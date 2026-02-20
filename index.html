@@ -71,4 +71,376 @@
             transition: transform 0.1s, box-shadow 0.1s;
         }
         .btn:active {
-            transform: scale
+            transform: scale(0.95);
+            box-shadow: 0 0 5px rgba(0, 255, 204, 0.6);
+        }
+        .stats {
+            color: #888;
+            margin-top: 20px;
+            font-size: 16px;
+        }
+        .hidden { display: none !important; }
+    </style>
+</head>
+<body>
+
+    <canvas id="gameCanvas"></canvas>
+    
+    <div id="ui-layer">
+        <div id="scoreDisplay" class="score-display hidden">0</div>
+        
+        <div id="mainMenu" class="menu">
+            <h1>MORPH</h1>
+            <p>Mantén presionado para estirarte.<br>Suelta para aplastarte.</p>
+            <button class="btn" id="startBtn">JUGAR</button>
+            <div class="stats" id="highScoreDisplay">High Score: 0</div>
+        </div>
+    </div>
+
+<script>
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    
+    // UI Elements
+    const mainMenu = document.getElementById('mainMenu');
+    const scoreDisplay = document.getElementById('scoreDisplay');
+    const startBtn = document.getElementById('startBtn');
+    const highScoreDisplay = document.getElementById('highScoreDisplay');
+
+    // Game Variables
+    let state = 'MENU'; // MENU, PLAYING, GAMEOVER
+    let score = 0;
+    let highScore = 0;
+    let frameCount = 0;
+    let baseSpeed = 5;
+    let speed = baseSpeed;
+    let shake = 0;
+
+    // Load Highscore
+    try {
+        highScore = localStorage.getItem('morph_hi') || 0;
+        highScoreDisplay.innerText = `High Score: ${highScore}`;
+    } catch(e) {}
+
+    // Input State
+    let isHolding = false;
+
+    // Responsive Canvas
+    function resize() {
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    // Player (Soft Body Blob)
+    const player = {
+        x: canvas.width / 2,
+        y: canvas.height * 0.3,
+        w: 100, h: 30, // Current dimensions
+        vw: 0, vh: 0,  // Velocities
+        targetW: 100, targetH: 30,
+        color: '#00FFCC',
+        trail: []
+    };
+
+    // Physics Constants
+    const SPRING = 0.3;
+    const DAMPING = 0.75;
+    
+    // Obstacles & Particles
+    let obstacles = [];
+    let particles = [];
+    let tunnelLines = [];
+
+    // --- Input Handling ---
+    function handleInputStart(e) {
+        if(e.type === 'touchstart') e.preventDefault();
+        if (state === 'PLAYING') isHolding = true;
+    }
+    function handleInputEnd(e) {
+        if(e.type === 'touchend') e.preventDefault();
+        isHolding = false;
+    }
+
+    window.addEventListener('mousedown', handleInputStart);
+    window.addEventListener('touchstart', handleInputStart, {passive: false});
+    window.addEventListener('keydown', (e) => { if(e.code === 'Space') handleInputStart(e); });
+
+    window.addEventListener('mouseup', handleInputEnd);
+    window.addEventListener('touchend', handleInputEnd);
+    window.addEventListener('keyup', (e) => { if(e.code === 'Space') handleInputEnd(e); });
+
+    startBtn.addEventListener('click', startGame);
+
+    // --- Game Logic ---
+    function startGame() {
+        state = 'PLAYING';
+        score = 0;
+        speed = baseSpeed;
+        frameCount = 0;
+        obstacles = [];
+        particles = [];
+        tunnelLines = [];
+        player.x = canvas.width / 2;
+        player.y = canvas.height * 0.3;
+        player.trail = [];
+        isHolding = false;
+        
+        mainMenu.classList.add('hidden');
+        scoreDisplay.classList.remove('hidden');
+        scoreDisplay.innerText = score;
+        
+        // Init tunnel background lines
+        for(let i=0; i<20; i++) {
+            tunnelLines.push({
+                x: Math.random() * canvas.width,
+                y: Math.random() * canvas.height,
+                len: Math.random() * 50 + 20,
+                speed: Math.random() * 2 + 1
+            });
+        }
+    }
+
+    function gameOver() {
+        state = 'GAMEOVER';
+        shake = 20; // Screen shake intensity
+        
+        // Explosion particles
+        for(let i=0; i<40; i++) {
+            particles.push({
+                x: player.x, y: player.y,
+                vx: (Math.random() - 0.5) * 15,
+                vy: (Math.random() - 0.5) * 15,
+                life: 1.0,
+                size: Math.random() * 8 + 2
+            });
+        }
+
+        if (score > highScore) {
+            highScore = score;
+            try { localStorage.setItem('morph_hi', highScore); } catch(e){}
+        }
+        
+        setTimeout(() => {
+            mainMenu.classList.remove('hidden');
+            scoreDisplay.classList.add('hidden');
+            mainMenu.querySelector('p').innerHTML = `Has chocado.<br>Puntuación final: <b style="color:#00FFCC">${score}</b>`;
+            highScoreDisplay.innerText = `High Score: ${highScore}`;
+            startBtn.innerText = "REINTENTAR";
+        }, 1000);
+    }
+
+    function spawnObstacle() {
+        // Types: 0 = Horizontal gap (requires resting state), 1 = Vertical gap (requires holding state)
+        const type = Math.random() > 0.5 ? 1 : 0;
+        const gapW = type === 0 ? 120 : 35;
+        const gapH = type === 0 ? 35 : 120;
+        
+        obstacles.push({
+            y: canvas.height + 100,
+            gapW: gapW,
+            gapH: gapH,
+            thickness: 20,
+            passed: false
+        });
+    }
+
+    // AABB Collision check
+    function rectIntersect(x1, y1, w1, h1, x2, y2, w2, h2) {
+        return x1 < x2 + w2 && x1 + w1 > x2 && y1 < y2 + h2 && y1 + h1 > y2;
+    }
+
+    // --- Update Loop ---
+    function update() {
+        if (state !== 'PLAYING') return;
+
+        // Update Physics (Soft Body Simulation)
+        player.targetW = isHolding ? 25 : 100;
+        player.targetH = isHolding ? 100 : 25;
+
+        // Spring acceleration
+        player.vw += (player.targetW - player.w) * SPRING;
+        player.vh += (player.targetH - player.h) * SPRING;
+        
+        // Dampening (Friction)
+        player.vw *= DAMPING;
+        player.vh *= DAMPING;
+
+        // Apply velocities
+        player.w += player.vw;
+        player.h += player.vh;
+
+        // Trail logic
+        player.trail.unshift({x: player.x, y: player.y, w: player.w, h: player.h});
+        if (player.trail.length > 15) player.trail.pop();
+
+        // Speed curve
+        speed = baseSpeed + (score * 0.2);
+
+        // Spawn Obstacles
+        let spawnRate = Math.max(60, 100 - score * 2);
+        if (frameCount % Math.floor(spawnRate) === 0) spawnObstacle();
+
+        // Update Obstacles
+        for (let i = obstacles.length - 1; i >= 0; i--) {
+            let obs = obstacles[i];
+            obs.y -= speed;
+
+            // Collision Detection
+            let px = player.x - player.w/2;
+            let py = player.y - player.h/2;
+            
+            // Frame walls coordinates
+            let obsTop = obs.y - obs.gapH/2 - obs.thickness;
+            let obsBottom = obs.y + obs.gapH/2;
+            let obsLeft = canvas.width/2 - obs.gapW/2 - 1000; // Left wall extends infinitely left
+            let obsRight = canvas.width/2 + obs.gapW/2;       // Right wall extends infinitely right
+
+            // Checking intersection with the 4 walls that make up the "Frame"
+            let hitLeft   = rectIntersect(px, py, player.w, player.h, obsLeft, obs.y - obs.gapH/2, 1000, obs.gapH);
+            let hitRight  = rectIntersect(px, py, player.w, player.h, obsRight, obs.y - obs.gapH/2, 1000, obs.gapH);
+            let hitTop    = rectIntersect(px, py, player.w, player.h, 0, obsTop, canvas.width, obs.thickness);
+            let hitBottom = rectIntersect(px, py, player.w, player.h, 0, obsBottom, canvas.width, obs.thickness);
+
+            if (hitLeft || hitRight || hitTop || hitBottom) {
+                gameOver();
+            }
+
+            // Score logic
+            if (!obs.passed && obs.y < player.y - obs.gapH/2) {
+                obs.passed = true;
+                score++;
+                scoreDisplay.innerText = score;
+                // Pop animation for score text
+                scoreDisplay.style.transform = "scale(1.3)";
+                setTimeout(() => scoreDisplay.style.transform = "scale(1)", 100);
+            }
+
+            if (obs.y < -200) obstacles.splice(i, 1);
+        }
+
+        // Update background
+        tunnelLines.forEach(line => {
+            line.y -= line.speed + speed * 0.5;
+            if(line.y < -line.len) {
+                line.y = canvas.height + line.len;
+                line.x = Math.random() * canvas.width;
+            }
+        });
+
+        frameCount++;
+    }
+
+    // --- Render Loop ---
+    function draw() {
+        // Clear screen with motion blur effect
+        ctx.fillStyle = '#050505';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        // Screen Shake Apply
+        ctx.save();
+        if (shake > 0) {
+            let dx = (Math.random() - 0.5) * shake;
+            let dy = (Math.random() - 0.5) * shake;
+            ctx.translate(dx, dy);
+            shake *= 0.9;
+            if(shake < 0.5) shake = 0;
+        }
+
+        // Draw Tunnel (Background lines)
+        ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+        ctx.lineWidth = 2;
+        tunnelLines.forEach(line => {
+            ctx.beginPath();
+            ctx.moveTo(line.x, line.y);
+            ctx.lineTo(line.x, line.y + line.len);
+            ctx.stroke();
+        });
+
+        // Draw Obstacles
+        ctx.lineWidth = 6;
+        obstacles.forEach(obs => {
+            let cx = canvas.width / 2;
+            ctx.strokeStyle = '#FFFFFF';
+            ctx.shadowBlur = 10;
+            ctx.shadowColor = 'rgba(255,255,255,0.5)';
+            
+            // Draw the "hole" frame
+            ctx.beginPath();
+            ctx.rect(cx - obs.gapW/2, obs.y - obs.gapH/2, obs.gapW, obs.gapH);
+            ctx.stroke();
+            ctx.shadowBlur = 0; // reset
+            
+            // Draw connecting lines to edges to make it look like a solid tunnel floor
+            ctx.strokeStyle = 'rgba(255,255,255,0.2)';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(0, obs.y);
+            ctx.lineTo(cx - obs.gapW/2, obs.y);
+            ctx.moveTo(cx + obs.gapW/2, obs.y);
+            ctx.lineTo(canvas.width, obs.y);
+            ctx.stroke();
+        });
+
+        // Draw Particles (Explosion)
+        for(let i = particles.length-1; i >= 0; i--) {
+            let p = particles[i];
+            p.x += p.vx;
+            p.y += p.vy;
+            p.life -= 0.02;
+            
+            ctx.fillStyle = `rgba(0, 255, 204, ${p.life})`;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, p.size, 0, Math.PI*2);
+            ctx.fill();
+
+            if(p.life <= 0) particles.splice(i, 1);
+        }
+
+        // Draw Player (Only if alive)
+        if (state === 'PLAYING') {
+            // Draw Trail
+            player.trail.forEach((t, index) => {
+                let alpha = 0.3 - (index / player.trail.length) * 0.3;
+                ctx.fillStyle = `rgba(0, 255, 204, ${alpha})`;
+                ctx.beginPath();
+                ctx.ellipse(t.x, t.y, t.w/2, t.h/2, 0, 0, Math.PI * 2);
+                ctx.fill();
+            });
+
+            // Calculate Wobble based on velocity
+            let wobble = Math.sin(frameCount * 0.5) * (Math.abs(player.vw) + Math.abs(player.vh)) * 0.1;
+
+            // Draw Blob
+            ctx.fillStyle = player.color;
+            ctx.shadowBlur = 20;
+            ctx.shadowColor = player.color;
+            ctx.beginPath();
+            ctx.ellipse(
+                player.x, 
+                player.y, 
+                Math.max(5, player.w/2 + wobble), 
+                Math.max(5, player.h/2 - wobble), 
+                0, 0, Math.PI * 2
+            );
+            ctx.fill();
+            ctx.shadowBlur = 0; // reset
+        }
+
+        ctx.restore(); // Restore shake translation
+    }
+
+    // --- Main Loop ---
+    function loop() {
+        update();
+        draw();
+        requestAnimationFrame(loop);
+    }
+
+    // Start Loop
+    loop();
+
+</script>
+</body>
+</html>
